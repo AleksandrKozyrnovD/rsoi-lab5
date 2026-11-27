@@ -8,7 +8,7 @@ import (
 func SlogMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		path := c.Request.URL.Path
-		raw := c.Request.URL.RawQuery
+		// Never log query parameters: OAuth clients may accidentally put credentials there.
 
 		c.Next()
 
@@ -21,7 +21,6 @@ func SlogMiddleware() gin.HandlerFunc {
 		slog.Info("request",
 			"method", method,
 			"path", path,
-			"raw_query", raw,
 			"status", status,
 			"client_ip", clientIP,
 			"user_agent", userAgent,
@@ -29,4 +28,3 @@ func SlogMiddleware() gin.HandlerFunc {
 		)
 	}
 }
-

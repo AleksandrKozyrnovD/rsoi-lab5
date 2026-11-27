@@ -6,6 +6,7 @@ import (
 	"gateway/api"
 	"gateway/config"
 	"gateway/logger"
+	"gateway/oauth"
 	"log"
 	"net/http"
 	"os"
@@ -39,7 +40,11 @@ func main() {
 	)
 	port := config.HTTP.Port
 
-	r := newRouter(controller, validator)
+	passwordHandler, err := oauth.NewPasswordHandler(config.OIDC, nil)
+	if err != nil {
+		log.Fatalf("init password grant: %v", err)
+	}
+	r := newRouter(controller, validator, passwordHandler)
 
 	log.Printf("Running at %s:%d", config.HTTP.Host, config.HTTP.Port)
 

@@ -257,14 +257,30 @@ jobs:
           : "${IP:?Ingress controller has no external IP}"
           export SERVICE_URL="http://$IP"
           curl --fail --retry 10 --retry-delay 3 --retry-all-errors --max-time 15 "$SERVICE_URL/manage/health"
+          # The public ingress is HTTP. Submit passwords only through the runner's
+          # loopback socket and authenticated TLS tunnel to the Kubernetes API.
+          kubectl port-forward --address 127.0.0.1 -n "$NAMESPACE" service/gateway 18080:8080 \
+            > "$RUNNER_TEMP/yc/oauth-forward.log" 2>&1 &
+          oauth_pid=$!
+          printf '%s\n' "$oauth_pid" > "$RUNNER_TEMP/yc/oauth-forward.pid"
+          export IDENTITY_PROVIDER_URL="http://127.0.0.1:18080"
+          for attempt in $(seq 1 30); do
+            kill -0 "$oauth_pid" || { echo '::error::OAuth port-forward exited'; exit 1; }
+            if curl --fail --silent --max-time 2 "$IDENTITY_PROVIDER_URL/manage/health"; then
+              break
+            fi
+            sleep 1
+          done
+          curl --fail --silent --show-error --max-time 5 "$IDENTITY_PROVIDER_URL/manage/health"
           python3 - <<'PY'
           import json
           import os
           from pathlib import Path
           values = {
               'serviceUrl': os.environ['SERVICE_URL'],
-              'identityProviderUrl': os.environ['OIDC_ISSUER'].rstrip('/'),
-              'audience': os.environ['OIDC_AUDIENCE'],
+              # The gateway translates the lab's clientId/clientSecret contract.
+              # Tokens are still issued by Auth0, not by the gateway.
+              'identityProviderUrl': os.environ['IDENTITY_PROVIDER_URL'],
               'clientId': os.environ['OIDC_CLIENT_ID'],
               'clientSecret': os.environ['OIDC_CLIENT_SECRET'],
               'username': os.environ['OIDC_TEST_USERNAME'],
@@ -315,6 +331,15 @@ jobs:
         run: |
           kubectl get deployments,statefulsets,pods,pvc -n "$NAMESPACE" -o wide
           kubectl get events -n "$NAMESPACE" --sort-by=.metadata.creationTimestamp | tail -n 60
+
+      - name: Stop OAuth tunnel
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/yc/oauth-forward.pid" ]; then
+            oauth_pid=$(<"$RUNNER_TEMP/yc/oauth-forward.pid")
+            kill "$oauth_pid" 2>/dev/null || true
+            rm -f "$RUNNER_TEMP/yc/oauth-forward.pid"
+          fi
 
       - name: Remove temporary Kubernetes API access
         if: always() && steps.yc.outcome == 'success' && steps.allow_runner.outcome != 'skipped'
