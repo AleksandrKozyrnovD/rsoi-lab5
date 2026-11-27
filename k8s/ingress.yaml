@@ -1,0 +1,19 @@
+# Apply after deploying gateway into the same namespace.
+# An Ingress Controller with class nginx must already be installed in the cluster.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gateway
+  namespace: test
+spec:
+  ingressClassName: nginx
+  rules:
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 8080
