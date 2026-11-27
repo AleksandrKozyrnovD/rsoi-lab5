@@ -10,6 +10,9 @@ metadata:
 type: Opaque
 stringData:
   config.yml: |
+    oidc:
+      issuer: {{ required "oidc.issuer is required" $.Values.oidc.issuer | quote }}
+      audience: {{ required "oidc.audience is required" $.Values.oidc.audience | quote }}
     http:
       host: "0.0.0.0"
       port: {{ $service.port }}

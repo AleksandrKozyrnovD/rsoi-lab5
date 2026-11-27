@@ -5,9 +5,11 @@ import (
 	"os"
 
 	"gopkg.in/yaml.v3"
+	"rsoi/common/auth"
 )
 
 type Config struct {
+	OIDC     auth.Config    `yaml:"oidc"`
 	HTTP     HTTPConfig     `yaml:"http"`
 	Database DatabaseConfig `yaml:"database"`
 }
@@ -46,5 +48,6 @@ func InitConfig(path string) (*Config, error) {
 		return nil, fmt.Errorf("unmarshal config: %w", err)
 	}
 
+	config.OIDC = config.OIDC.FromEnv()
 	return &config, nil
 }

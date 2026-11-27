@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"payment-service/models"
 	"payment-service/service"
+	"rsoi/common/auth"
 )
 
 type V1 struct {
@@ -19,6 +20,10 @@ func NewV1(paymentService service.PaymentService) *V1 {
 
 // POST /api/v1/payment
 func (a *V1) HandlePaymentCreate(c *gin.Context) {
+	subject, ok := auth.RequireSubject(c)
+	if !ok {
+		return
+	}
 	var req models.PaymentRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.ValidationErrorResponse{
@@ -38,6 +43,7 @@ func (a *V1) HandlePaymentCreate(c *gin.Context) {
 		return
 	}
 
+	req.Subject = subject
 	created, err := a.paymentService.Create(req)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
@@ -66,6 +72,10 @@ func (a *V1) HandlePaymentGetByUID(c *gin.Context) {
 		return
 	}
 
+	if payment.Subject != auth.Subject(c.Request.Context()) || payment.Subject == "" {
+		c.JSON(http.StatusNotFound, models.ErrorResponse{Message: "Payment not found"})
+		return
+	}
 	c.JSON(http.StatusOK, toPaymentResponse(payment))
 }
 
@@ -77,7 +87,20 @@ func (a *V1) HandlePaymentCancel(c *gin.Context) {
 		return
 	}
 
-	_, err := a.paymentService.Cancel(paymentUID)
+	payment, err := a.paymentService.GetByUID(paymentUID)
+	if err != nil {
+		if errors.Is(err, service.ErrNotFound) {
+			c.JSON(http.StatusNotFound, models.ErrorResponse{Message: "Payment not found"})
+		} else {
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
+		}
+		return
+	}
+	if payment.Subject != auth.Subject(c.Request.Context()) || payment.Subject == "" {
+		c.JSON(http.StatusNotFound, models.ErrorResponse{Message: "Payment not found"})
+		return
+	}
+	_, err = a.paymentService.Cancel(paymentUID)
 	if err != nil {
 		if errors.Is(err, service.ErrNotFound) {
 			c.JSON(http.StatusNotFound, models.ErrorResponse{Message: "Payment not found"})

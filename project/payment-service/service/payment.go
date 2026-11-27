@@ -34,6 +34,7 @@ func (s *paymentService) Create(req models.PaymentRequest) (models.Payment, erro
 	}
 
 	payment := &models.Payment{
+		Subject:    req.Subject,
 		PaymentUID: uuid.New(),
 		Status:     models.PaymentStatusPaid,
 		Price:      req.Price,

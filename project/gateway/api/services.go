@@ -11,37 +11,28 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
-
 	"gateway/models"
+	"github.com/cenkalti/backoff/v4"
+	"rsoi/common/auth"
 )
-
 
 var (
 	ErrNotFound           = errors.New("not found")
 	ErrAlreadyCanceled    = errors.New("already canceled")
 	ErrServiceUnavailable = errors.New("service unavailable")
+	ErrUnauthorized       = errors.New("unauthorized")
 )
-
 
 type ClientOption func(*serviceClient)
 
-// WithRetryConfig overrides the default retry/backoff settings.
 func WithRetryConfig(cfg RetryConfig) ClientOption {
-	return func(s *serviceClient) {
-		s.retryCfg = cfg
-	}
+	return func(s *serviceClient) { s.retryCfg = cfg }
 }
 
-// WithCircuitBreakerConfig overrides the default circuit-breaker settings.
 func WithCircuitBreakerConfig(cfg CircuitBreakerConfig) ClientOption {
-	return func(s *serviceClient) {
-		s.cbCfg = cfg
-		s.cb = newCircuitBreaker[any](s.baseURL, cfg)
-	}
+	return func(s *serviceClient) { s.cbCfg = cfg; s.cb = newCircuitBreaker[any](s.baseURL, cfg) }
 }
 
-// serviceClient — обёртка над http.Client с baseURL, CB и retry
 type serviceClient struct {
 	baseURL  string
 	http     *http.Client
@@ -50,31 +41,29 @@ type serviceClient struct {
 	cb       *CircuitBreaker[any]
 }
 
-func newServiceClient(baseURL string) *serviceClient {
-	return &serviceClient{
-		baseURL:  baseURL,
-		http:     &http.Client{Timeout: 10 * time.Second},
-		retryCfg: DefaultRetryConfig(),
-		cbCfg:    DefaultCircuitBreakerConfig(),
-		cb:       newCircuitBreaker[any](baseURL, DefaultCircuitBreakerConfig()),
+func newServiceClient(baseURL string, opts ...ClientOption) *serviceClient {
+	s := &serviceClient{baseURL: baseURL, http: &http.Client{
+		Timeout: 10 * time.Second,
+		// Never forward a user's credential to a redirect target.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, retryCfg: DefaultRetryConfig(), cbCfg: DefaultCircuitBreakerConfig(),
+		cb: newCircuitBreaker[any](baseURL, DefaultCircuitBreakerConfig())}
+	for _, opt := range opts {
+		opt(s)
 	}
+	return s
 }
 
-// forwardRequestRaw performs an HTTP request with retry + exponential backoff.
-// Returns (statusCode, error).
-//   - For 4xx responses statusCode is set and error is nil.
-//   - For 5xx / network errors it returns ErrServiceUnavailable after retries.
-func (s *serviceClient) forwardRequestRaw(
-	method, path string,
-	body any,
-	headers map[string]string,
-	out any,
-) (int, error) {
-	var status int
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+// Every attempt (including compensation and retries) uses this request's original
+// verified token. No per-user data is written to the shared client.
+func (s *serviceClient) forwardRequestRaw(ctx context.Context, method, path string, body, out any) (int, error) {
+	token := auth.Token(ctx)
+	if token == "" {
+		return http.StatusUnauthorized, ErrUnauthorized
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-
+	var status int
 	err := retryExecute(ctx, s.retryCfg, func() error {
 		var reader io.Reader
 		if body != nil {
@@ -84,35 +73,33 @@ func (s *serviceClient) forwardRequestRaw(
 			}
 			reader = bytes.NewReader(data)
 		}
-
-		req, err := http.NewRequest(method, s.baseURL+path, reader)
+		req, err := http.NewRequestWithContext(ctx, method, s.baseURL+path, reader)
 		if err != nil {
 			return backoff.Permanent(err)
 		}
+		req.Header.Set("Authorization", "Bearer "+token)
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-
 		resp, err := s.http.Do(req)
 		if err != nil {
-			return err // retryable: network
+			return err
 		}
 		defer resp.Body.Close()
-
-		// 5xx — retryable
 		if resp.StatusCode >= 500 {
 			return fmt.Errorf("server error %d", resp.StatusCode)
 		}
-
-		// Only decode successful responses (4xx bodies are error payloads
-		// that we do not need to unmarshal into the success model).
-		if out != nil && resp.StatusCode < 400 {
+		status = resp.StatusCode
+		if status == http.StatusUnauthorized {
+			return backoff.Permanent(ErrUnauthorized)
+		}
+		if status >= 300 && status < 400 {
+			return backoff.Permanent(errors.New("unexpected upstream redirect"))
+		}
+		if out != nil && status < 400 {
 			data, err := io.ReadAll(resp.Body)
 			if err != nil {
-				return err // retryable
+				return err
 			}
 			if len(data) > 0 {
 				if err := json.Unmarshal(data, out); err != nil {
@@ -120,313 +107,142 @@ func (s *serviceClient) forwardRequestRaw(
 				}
 			}
 		}
-
-		status = resp.StatusCode
 		return nil
 	})
-
+	if errors.Is(err, ErrUnauthorized) {
+		return http.StatusUnauthorized, ErrUnauthorized
+	}
 	if err != nil {
 		return 0, ErrServiceUnavailable
 	}
 	return status, nil
 }
 
-// forwardRequest optionally wraps forwardRequestRaw with a circuit breaker.
-func (s *serviceClient) forwardRequest(
-	method, path string,
-	body any,
-	headers map[string]string,
-	out any,
-	useCB bool,
-) (int, error) {
-	if useCB {
-		var status int
-		var innerErr error
-		_, cbErr := s.cb.Execute(func() (any, error) {
-			status, innerErr = s.forwardRequestRaw(method, path, body, headers, out)
-			return nil, innerErr
-		})
-		if cbErr != nil {
-			return 0, ErrServiceUnavailable
-		}
-		return status, innerErr
+func (s *serviceClient) forwardRequest(ctx context.Context, method, path string, body, out any, useCB bool) (int, error) {
+	if !useCB {
+		return s.forwardRequestRaw(ctx, method, path, body, out)
 	}
-	return s.forwardRequestRaw(method, path, body, headers, out)
+	var status int
+	var innerErr error
+	_, cbErr := s.cb.Execute(func() (any, error) {
+		status, innerErr = s.forwardRequestRaw(ctx, method, path, body, out)
+		// An authentication failure must not trip the availability circuit breaker.
+		if errors.Is(innerErr, ErrUnauthorized) {
+			return nil, nil
+		}
+		return nil, innerErr
+	})
+	if errors.Is(innerErr, ErrUnauthorized) {
+		return http.StatusUnauthorized, ErrUnauthorized
+	}
+	if cbErr != nil {
+		return 0, ErrServiceUnavailable
+	}
+	return status, innerErr
 }
 
-// LoyaltyService
-type LoyaltyClient struct {
-	svc *serviceClient
+func responseError(service string, status int, err error) error {
+	if err != nil {
+		return err
+	}
+	if status == http.StatusUnauthorized {
+		return ErrUnauthorized
+	}
+	if status >= 400 {
+		return fmt.Errorf("%s service returned status %d", service, status)
+	}
+	return nil
 }
+
+type LoyaltyClient struct{ svc *serviceClient }
 
 func NewLoyaltyClient(baseURL string, opts ...ClientOption) *LoyaltyClient {
-	svc := newServiceClient(baseURL)
-	for _, opt := range opts {
-		opt(svc)
-	}
-	return &LoyaltyClient{svc: svc}
+	return &LoyaltyClient{svc: newServiceClient(baseURL, opts...)}
 }
 
-// GetLoyalty — read operation, uses Circuit Breaker.
-func (l *LoyaltyClient) GetLoyalty(username string) (*models.LoyaltyInfoResponse, error) {
+func (l *LoyaltyClient) GetLoyalty(ctx context.Context, username string) (*models.LoyaltyInfoResponse, error) {
 	var out models.LoyaltyInfoResponse
-	status, err := l.svc.forwardRequest(
-		http.MethodGet,
-		"/api/v1/loyalty/"+url.PathEscape(username),
-		nil, nil, &out,
-		true, // use CB
-	)
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case status == http.StatusOK:
-		return &out, nil
-	case status == http.StatusNotFound:
+	status, err := l.svc.forwardRequest(ctx, http.MethodGet, "/api/v1/loyalty/"+url.PathEscape(username), nil, &out, true)
+	if err == nil && status == http.StatusNotFound {
 		return nil, ErrNotFound
-	default:
-		return nil, fmt.Errorf("loyalty service returned status %d", status)
 	}
+	return &out, responseError("loyalty", status, err)
 }
-
-// CreateLoyalty — write operation, no Circuit Breaker.
-func (l *LoyaltyClient) CreateLoyalty(username string) (*models.LoyaltyInfoResponse, error) {
-	req := models.LoyaltyRequest{
-		Username:         username,
-		ReservationCount: 0,
-		Status:           models.StatusBronze,
-		Discount:         5,
-	}
+func (l *LoyaltyClient) CreateLoyalty(ctx context.Context, username string) (*models.LoyaltyInfoResponse, error) {
 	var out models.LoyaltyInfoResponse
-	status, err := l.svc.forwardRequest(
-		http.MethodPost,
-		"/api/v1/loyalty",
-		req, nil, &out,
-		false,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if status >= 400 {
-		return nil, fmt.Errorf("loyalty service returned status %d", status)
-	}
-	return &out, nil
+	req := models.LoyaltyRequest{Username: username, Status: models.StatusBronze, Discount: 5}
+	status, err := l.svc.forwardRequest(ctx, http.MethodPost, "/api/v1/loyalty", req, &out, false)
+	return &out, responseError("loyalty", status, err)
+}
+func (l *LoyaltyClient) IncrementReservations(ctx context.Context, username string) error {
+	status, err := l.svc.forwardRequest(ctx, http.MethodPost, "/api/v1/loyalty/"+url.PathEscape(username)+"/reservations", nil, nil, false)
+	return responseError("loyalty", status, err)
+}
+func (l *LoyaltyClient) DecrementReservations(ctx context.Context, username string) error {
+	status, err := l.svc.forwardRequest(ctx, http.MethodDelete, "/api/v1/loyalty/"+url.PathEscape(username)+"/reservations", nil, nil, false)
+	return responseError("loyalty", status, err)
 }
 
-func (l *LoyaltyClient) IncrementReservations(username string) error {
-	status, err := l.svc.forwardRequest(
-		http.MethodPost,
-		"/api/v1/loyalty/"+url.PathEscape(username)+"/reservations",
-		nil, nil, nil,
-		false,
-	)
-	if err != nil {
-		return err
-	}
-	if status >= 400 {
-		return fmt.Errorf("loyalty service returned status %d", status)
-	}
-	return nil
-}
-
-func (l *LoyaltyClient) DecrementReservations(username string) error {
-	status, err := l.svc.forwardRequest(
-		http.MethodDelete,
-		"/api/v1/loyalty/"+url.PathEscape(username)+"/reservations",
-		nil, nil, nil,
-		false,
-	)
-	if err != nil {
-		return err
-	}
-	if status >= 400 {
-		return fmt.Errorf("loyalty service returned status %d", status)
-	}
-	return nil
-}
-
-// ReservationService
-type ReservationClient struct {
-	svc *serviceClient
-}
+type ReservationClient struct{ svc *serviceClient }
 
 func NewReservationClient(baseURL string, opts ...ClientOption) *ReservationClient {
-	svc := newServiceClient(baseURL)
-	for _, opt := range opts {
-		opt(svc)
-	}
-	return &ReservationClient{svc: svc}
+	return &ReservationClient{svc: newServiceClient(baseURL, opts...)}
 }
-
-// ListHotels — read operation, uses Circuit Breaker.
-func (r *ReservationClient) ListHotels(page, size int) (*models.PaginationResponse, error) {
+func (r *ReservationClient) ListHotels(ctx context.Context, page, size int) (*models.PaginationResponse, error) {
 	var out models.PaginationResponse
-	status, err := r.svc.forwardRequest(
-		http.MethodGet,
-		fmt.Sprintf("/api/v1/hotels?page=%d&size=%d", page, size),
-		nil, nil, &out,
-		true,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if status >= 400 {
-		return nil, fmt.Errorf("reservation service returned status %d", status)
-	}
-	return &out, nil
+	status, err := r.svc.forwardRequest(ctx, http.MethodGet, fmt.Sprintf("/api/v1/hotels?page=%d&size=%d", page, size), nil, &out, true)
+	return &out, responseError("reservation", status, err)
 }
-
-// ListReservations — read operation, uses Circuit Breaker.
-func (r *ReservationClient) ListReservations(username string) ([]models.ReservationResponse, error) {
-	var out []models.ReservationResponse
-	status, err := r.svc.forwardRequest(
-		http.MethodGet,
-		"/api/v1/reservations",
-		nil, map[string]string{"X-User-Name": username}, &out,
-		true,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if status >= 400 {
-		return nil, fmt.Errorf("reservation service returned status %d", status)
-	}
+func (r *ReservationClient) ListReservations(ctx context.Context, username string) ([]models.ReservationResponse, error) {
+	out := []models.ReservationResponse{}
+	status, err := r.svc.forwardRequest(ctx, http.MethodGet, "/api/v1/reservations", nil, &out, true)
 	if out == nil {
 		out = []models.ReservationResponse{}
 	}
-	return out, nil
+	return out, responseError("reservation", status, err)
 }
-
-// GetReservation — read operation, uses Circuit Breaker.
-func (r *ReservationClient) GetReservation(username, reservationUid string) (*models.ReservationResponse, error) {
+func (r *ReservationClient) GetReservation(ctx context.Context, username, uid string) (*models.ReservationResponse, error) {
 	var out models.ReservationResponse
-	status, err := r.svc.forwardRequest(
-		http.MethodGet,
-		"/api/v1/reservations/"+url.PathEscape(reservationUid),
-		nil, map[string]string{"X-User-Name": username}, &out,
-		true,
-	)
-	if err != nil {
-		return nil, err
-	}
-	switch {
-	case status == http.StatusOK:
-		return &out, nil
-	case status == http.StatusNotFound:
+	status, err := r.svc.forwardRequest(ctx, http.MethodGet, "/api/v1/reservations/"+url.PathEscape(uid), nil, &out, true)
+	if err == nil && status == http.StatusNotFound {
 		return nil, ErrNotFound
-	default:
-		return nil, fmt.Errorf("reservation service returned status %d", status)
 	}
+	return &out, responseError("reservation", status, err)
 }
-
-// CreateReservation — write operation, no Circuit Breaker.
-func (r *ReservationClient) CreateReservation(
-	username string,
-	req models.CreateReservationRequest,
-) (*models.CreateReservationResponse, error) {
+func (r *ReservationClient) CreateReservation(ctx context.Context, username string, req models.CreateReservationRequest) (*models.CreateReservationResponse, error) {
 	var out models.CreateReservationResponse
-	status, err := r.svc.forwardRequest(
-		http.MethodPost,
-		"/api/v1/reservations",
-		req, map[string]string{"X-User-Name": username}, &out,
-		false,
-	)
-	if err != nil {
-		return nil, err
+	status, err := r.svc.forwardRequest(ctx, http.MethodPost, "/api/v1/reservations", req, &out, false)
+	return &out, responseError("reservation", status, err)
+}
+func (r *ReservationClient) CancelReservation(ctx context.Context, username, uid string) error {
+	status, err := r.svc.forwardRequest(ctx, http.MethodDelete, "/api/v1/reservations/"+url.PathEscape(uid), nil, nil, false)
+	if err == nil {
+		if status == http.StatusNotFound {
+			return ErrNotFound
+		}
+		if status == http.StatusBadRequest {
+			return ErrAlreadyCanceled
+		}
 	}
-	if status >= 400 {
-		return nil, fmt.Errorf("reservation service returned status %d", status)
-	}
-	return &out, nil
+	return responseError("reservation", status, err)
+}
+func (r *ReservationClient) UncancelReservation(ctx context.Context, username, uid string) error {
+	status, err := r.svc.forwardRequest(ctx, http.MethodPatch, "/api/v1/reservations/"+url.PathEscape(uid)+"/uncancel", nil, nil, false)
+	return responseError("reservation", status, err)
 }
 
-// CancelReservation — write operation, no Circuit Breaker.
-func (r *ReservationClient) CancelReservation(username, reservationUid string) error {
-	status, err := r.svc.forwardRequest(
-		http.MethodDelete,
-		"/api/v1/reservations/"+url.PathEscape(reservationUid),
-		nil, map[string]string{"X-User-Name": username}, nil,
-		false,
-	)
-	if err != nil {
-		return err
-	}
-	switch {
-	case status == http.StatusNotFound:
-		return ErrNotFound
-	case status == http.StatusBadRequest:
-		return ErrAlreadyCanceled
-	case status >= 400:
-		return fmt.Errorf("reservation service returned status %d", status)
-	}
-	return nil
-}
-
-// UncancelReservation — compensating action for rolling back a cancellation.
-func (r *ReservationClient) UncancelReservation(username, reservationUid string) error {
-	status, err := r.svc.forwardRequest(
-		http.MethodPatch,
-		"/api/v1/reservations/"+url.PathEscape(reservationUid)+"/uncancel",
-		nil, map[string]string{"X-User-Name": username}, nil,
-		false,
-	)
-	if err != nil {
-		return err
-	}
-	if status >= 400 {
-		return fmt.Errorf("reservation service returned status %d", status)
-	}
-	return nil
-}
-
-// ============================================================
-// PaymentService
-// ============================================================
-
-type PaymentClient struct {
-	svc *serviceClient
-}
+type PaymentClient struct{ svc *serviceClient }
 
 func NewPaymentClient(baseURL string, opts ...ClientOption) *PaymentClient {
-	svc := newServiceClient(baseURL)
-	for _, opt := range opts {
-		opt(svc)
-	}
-	return &PaymentClient{svc: svc}
+	return &PaymentClient{svc: newServiceClient(baseURL, opts...)}
 }
-
-// Pay — write operation, no Circuit Breaker.
-func (p *PaymentClient) Pay(price int) (*models.PaymentResponse, error) {
+func (p *PaymentClient) Pay(ctx context.Context, price int) (*models.PaymentResponse, error) {
 	var out models.PaymentResponse
-	status, err := p.svc.forwardRequest(
-		http.MethodPost,
-		"/api/v1/payment",
-		models.PaymentRequest{Price: price},
-		nil, &out,
-		false,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if status >= 400 {
-		return nil, fmt.Errorf("payment service returned status %d", status)
-	}
-	return &out, nil
+	status, err := p.svc.forwardRequest(ctx, http.MethodPost, "/api/v1/payment", models.PaymentRequest{Price: price}, &out, false)
+	return &out, responseError("payment", status, err)
 }
-
-// Reverse — compensating action that reverses a previously successful payment.
-func (p *PaymentClient) Reverse(paymentUid string) error {
-	status, err := p.svc.forwardRequest(
-		http.MethodPost,
-		"/api/v1/payment/"+url.PathEscape(paymentUid)+"/reverse",
-		nil, nil, nil,
-		false,
-	)
-	if err != nil {
-		return err
-	}
-	if status >= 400 {
-		return fmt.Errorf("payment service returned status %d", status)
-	}
-	return nil
+func (p *PaymentClient) Reverse(ctx context.Context, uid string) error {
+	// Payment service exposes DELETE for cancellation (not POST .../reverse).
+	status, err := p.svc.forwardRequest(ctx, http.MethodDelete, "/api/v1/payment/"+url.PathEscape(uid), nil, nil, false)
+	return responseError("payment", status, err)
 }

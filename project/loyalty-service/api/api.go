@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"loyalty-service/models"
 	"loyalty-service/service"
+	"rsoi/common/auth"
 )
 
 type V1 struct {
@@ -19,6 +20,10 @@ func NewV1(loyaltyService service.LoyaltyService) *V1 {
 
 // POST /api/v1/loyalty
 func (a *V1) HandleLoyaltyCreate(c *gin.Context) {
+	subject, ok := auth.RequireSubject(c)
+	if !ok {
+		return
+	}
 	var req models.LoyaltyRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, models.ValidationErrorResponse{
@@ -30,6 +35,11 @@ func (a *V1) HandleLoyaltyCreate(c *gin.Context) {
 		return
 	}
 
+	if req.Username != "" && req.Username != subject {
+		c.JSON(http.StatusNotFound, models.ErrorResponse{Message: "Loyalty info not found"})
+		return
+	}
+	req.Username = subject
 	if errs := validateLoyaltyRequest(req); len(errs) > 0 {
 		c.JSON(http.StatusBadRequest, models.ValidationErrorResponse{
 			Message: "Invalid data",
@@ -53,9 +63,8 @@ func (a *V1) HandleLoyaltyCreate(c *gin.Context) {
 
 // GET /api/v1/loyalty/{username}
 func (a *V1) HandleLoyaltyGetByUsername(c *gin.Context) {
-	username := c.Param("username")
-	if username == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Message: "username is required"})
+	username, ok := ownSubject(c)
+	if !ok {
 		return
 	}
 
@@ -74,9 +83,8 @@ func (a *V1) HandleLoyaltyGetByUsername(c *gin.Context) {
 
 // POST /api/v1/loyalty/{username}/reservations
 func (a *V1) HandleLoyaltyIncrementReservations(c *gin.Context) {
-	username := c.Param("username")
-	if username == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Message: "username is required"})
+	username, ok := ownSubject(c)
+	if !ok {
 		return
 	}
 
@@ -95,9 +103,8 @@ func (a *V1) HandleLoyaltyIncrementReservations(c *gin.Context) {
 
 // DELETE /api/v1/loyalty/{username}/reservations
 func (a *V1) HandleLoyaltyDecrementReservations(c *gin.Context) {
-	username := c.Param("username")
-	if username == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Message: "username is required"})
+	username, ok := ownSubject(c)
+	if !ok {
 		return
 	}
 
@@ -115,6 +122,18 @@ func (a *V1) HandleLoyaltyDecrementReservations(c *gin.Context) {
 }
 
 // ---------- helpers ----------
+
+func ownSubject(c *gin.Context) (string, bool) {
+	subject, ok := auth.RequireSubject(c)
+	if !ok {
+		return "", false
+	}
+	if c.Param("username") != subject {
+		c.JSON(http.StatusNotFound, models.ErrorResponse{Message: "Loyalty info not found"})
+		return "", false
+	}
+	return subject, true
+}
 
 func validateLoyaltyRequest(req models.LoyaltyRequest) []models.ErrorDescription {
 	errs := []models.ErrorDescription{}

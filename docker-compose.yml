@@ -1,4 +1,7 @@
-version: "3"
+x-oidc: &oidc
+  OIDC_ISSUER: ${OIDC_ISSUER:-https://rsoi-lab5-dev.us.auth0.com/}
+  OIDC_AUDIENCE: ${OIDC_AUDIENCE:-https://rsoi-lab5/api}
+
 services:
   postgres:
     image: library/postgres:13
@@ -10,12 +13,15 @@ services:
       POSTGRES_DB: postgres
     volumes:
       - db-data:/var/lib/postgresql/data
-      - ./postgres/:/docker-entrypoint-initdb.d/
+      - ./scripts/local-init.sql:/docker-entrypoint-initdb.d/10-init.sql:ro
     ports:
       - "5432:5432"
 
   loyalty-service:
-    build: ./project/loyalty-service/
+    build:
+      context: ./project
+      dockerfile: loyalty-service/Dockerfile
+    environment: *oidc
     container_name: loyalty-service
     ports:
       - "8050:8050"
@@ -24,7 +30,10 @@ services:
     restart: on-failure
 
   payment-service:
-    build: ./project/payment-service/
+    build:
+      context: ./project
+      dockerfile: payment-service/Dockerfile
+    environment: *oidc
     container_name: payment-service
     ports:
       - "8060:8060"
@@ -33,7 +42,10 @@ services:
     restart: on-failure
 
   reservation-service:
-    build: ./project/reservation-service/
+    build:
+      context: ./project
+      dockerfile: reservation-service/Dockerfile
+    environment: *oidc
     container_name: reservation-service
     ports:
       - "8070:8070"
@@ -42,7 +54,10 @@ services:
     restart: on-failure
 
   gateway-service:
-    build: ./project/gateway/
+    build:
+      context: ./project
+      dockerfile: gateway/Dockerfile
+    environment: *oidc
     container_name: gateway-service
     ports:
       - "8080:8080"

@@ -9,6 +9,7 @@ const (
 
 // GORM-модель таблицы payment
 type Payment struct {
+	Subject    string    `gorm:"column:owner_sub;not null;default:'';index" json:"-"`
 	ID         int       `gorm:"primaryKey;column:id"`
 	PaymentUID uuid.UUID `gorm:"column:payment_uid;type:uuid;uniqueIndex;not null"`
 	Status     string    `gorm:"column:status;type:varchar(20);not null;check:status IN ('PAID','CANCELED')"`

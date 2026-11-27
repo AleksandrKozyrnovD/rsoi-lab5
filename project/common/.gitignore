@@ -1,0 +1,2 @@
+# The template's root .gitignore excludes *.mod*; this module must be versioned.
+!go.mod

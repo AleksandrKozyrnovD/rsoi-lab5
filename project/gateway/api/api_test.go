@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"rsoi/common/testutil"
 
 	"gateway/models"
 )
@@ -20,7 +22,7 @@ type meLoyaltyStub struct {
 	err      error
 }
 
-func (s meLoyaltyStub) GetLoyalty(string) (*models.LoyaltyInfoResponse, error) {
+func (s meLoyaltyStub) GetLoyalty(context.Context, string) (*models.LoyaltyInfoResponse, error) {
 	return s.response, s.err
 }
 
@@ -29,12 +31,14 @@ type meReservationsStub struct {
 	reservations []models.ReservationResponse
 }
 
-func (s meReservationsStub) ListReservations(string) ([]models.ReservationResponse, error) {
+func (s meReservationsStub) ListReservations(context.Context, string) ([]models.ReservationResponse, error) {
 	return s.reservations, nil
 }
 
 func TestHandleGetMeLoyalty(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	issuer := testutil.NewIssuer(t)
+	token := issuer.Token(t, "auth0|test-user")
 	reservations := []models.ReservationResponse{{ReservationUid: "reservation-1"}}
 	tests := []struct {
 		name        string
@@ -74,9 +78,10 @@ func TestHandleGetMeLoyalty(t *testing.T) {
 			handler := NewV1(meLoyaltyStub{response: tt.loyalty, err: tt.err},
 				meReservationsStub{reservations: reservations}, nil)
 			router := gin.New()
+			router.Use(issuer.Validator.Middleware())
 			router.GET("/api/v1/me", handler.HandleGetMe)
 			request := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
-			request.Header.Set("X-User-Name", "Test Max")
+			request.Header.Set("Authorization", "Bearer "+token)
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, request)
 

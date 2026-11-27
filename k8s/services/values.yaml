@@ -9,6 +9,10 @@ database:
 # See k8s/postgres/credentials.example.yaml.
 # Only the matching password is mounted in each backend service.
 auth: {}
+# Public JWT validation settings. Client credentials are NOT mounted in services.
+oidc:
+  issuer: https://rsoi-lab5-dev.us.auth0.com/
+  audience: https://rsoi-lab5/api
 resources:
   requests:
     cpu: 50m
@@ -20,7 +24,7 @@ healthPath: /manage/health
 
 services:
   gateway:
-    image: tsardrobovik/gateway-service:4
+    image: tsardrobovik/gateway-service:5
     port: 8080
     database:
       enabled: false
@@ -30,7 +34,7 @@ services:
       reservation: http://reservation-service:8070
 
   loyalty-service:
-    image: tsardrobovik/loyalty-service:4
+    image: tsardrobovik/loyalty-service:5
     port: 8050
     database:
       enabled: true
@@ -39,7 +43,7 @@ services:
       password: ""
 
   payment-service:
-    image: tsardrobovik/payment-service:4
+    image: tsardrobovik/payment-service:5
     port: 8060
     database:
       enabled: true
@@ -48,7 +52,7 @@ services:
       password: ""
 
   reservation-service:
-    image: tsardrobovik/reservation-service:4
+    image: tsardrobovik/reservation-service:5
     port: 8070
     database:
       enabled: true

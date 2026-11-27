@@ -32,7 +32,9 @@ func Init(url string) *gorm.DB {
 		panic("database init")
 	}
 
-	db.AutoMigrate(&models.Payment{})
+	if err := db.AutoMigrate(&models.Payment{}); err != nil {
+		panic("payment database migration failed")
+	}
 
 	return db
 }

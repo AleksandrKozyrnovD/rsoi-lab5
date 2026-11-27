@@ -1,101 +1,77 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
 	"sync"
 	"time"
 
-	"github.com/gin-gonic/gin"
-
 	"gateway/models"
+	"github.com/gin-gonic/gin"
+	"rsoi/common/auth"
 )
 
-// ============================================================
-// Интерфейсы действий микросервисов
-// ============================================================
-
+// Context carries the verified identity, original access token and cancellation.
+// Tokens are never stored in shared service clients or pending compensation state.
 type LoyaltyService interface {
-	GetLoyalty(username string) (*models.LoyaltyInfoResponse, error)
-	CreateLoyalty(username string) (*models.LoyaltyInfoResponse, error)
-	IncrementReservations(username string) error
-	DecrementReservations(username string) error
+	GetLoyalty(context.Context, string) (*models.LoyaltyInfoResponse, error)
+	CreateLoyalty(context.Context, string) (*models.LoyaltyInfoResponse, error)
+	IncrementReservations(context.Context, string) error
+	DecrementReservations(context.Context, string) error
 }
 
 type ReservationService interface {
-	ListHotels(page, size int) (*models.PaginationResponse, error)
-	ListReservations(username string) ([]models.ReservationResponse, error)
-	GetReservation(username, reservationUid string) (*models.ReservationResponse, error)
-	CreateReservation(username string, req models.CreateReservationRequest) (*models.CreateReservationResponse, error)
-	CancelReservation(username, reservationUid string) error
-	UncancelReservation(username, reservationUid string) error
+	ListHotels(context.Context, int, int) (*models.PaginationResponse, error)
+	ListReservations(context.Context, string) ([]models.ReservationResponse, error)
+	GetReservation(context.Context, string, string) (*models.ReservationResponse, error)
+	CreateReservation(context.Context, string, models.CreateReservationRequest) (*models.CreateReservationResponse, error)
+	CancelReservation(context.Context, string, string) error
+	UncancelReservation(context.Context, string, string) error
 }
 
 type PaymentService interface {
-	Pay(price int) (*models.PaymentResponse, error)
-	Reverse(paymentUid string) error
+	Pay(context.Context, int) (*models.PaymentResponse, error)
+	Reverse(context.Context, string) error
 }
 
 type V1 struct {
-	loyalty      LoyaltyService
-	reservations ReservationService
-	payments     PaymentService
-
+	loyalty           LoyaltyService
+	reservations      ReservationService
+	payments          PaymentService
 	mu                sync.Mutex
-	pendingDecrements map[string]int // username -> сколько декрементов не применилось
+	pendingDecrements map[string]int
 }
 
 func NewV1(loyalty LoyaltyService, reservations ReservationService, payments PaymentService) *V1 {
-	return &V1{
-		loyalty:           loyalty,
-		reservations:      reservations,
-		payments:          payments,
-		pendingDecrements: make(map[string]int),
-	}
+	return &V1{loyalty: loyalty, reservations: reservations, payments: payments,
+		pendingDecrements: make(map[string]int)}
 }
 
-// ============================================================
-// helpers
-// ============================================================
+func getUserName(c *gin.Context) (string, bool) { return auth.RequireSubject(c) }
 
-// getUserName достаёт X-User-Name. Если заголовка нет — пишет 400 и false.
-func getUserName(c *gin.Context) (string, bool) {
-	username := c.GetHeader("X-User-Name")
-	if username == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Message: "X-User-Name header is required"})
-		return "", false
+func writeError(c *gin.Context, err error) {
+	if errors.Is(err, ErrUnauthorized) {
+		auth.Unauthorized(c)
+		return
 	}
-	return username, true
+	c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
 }
 
-// defaultLoyalty returns a fallback loyalty object when the loyalty service
-// is unavailable (non-critical data source).
-func defaultLoyalty() *models.LoyaltyInfoResponse {
-	return &models.LoyaltyInfoResponse{
-		Status:           models.StatusBronze,
-		Discount:         5,
-		ReservationCount: 0,
+func (a *V1) getLoyalty(ctx context.Context, username string) (*models.LoyaltyInfoResponse, error) {
+	if err := a.flushPendingDecrements(ctx, username); err != nil {
+		return nil, err
 	}
-}
-
-// getLoyalty тянет лояльность; если сервис отдаёт ErrNotFound — создаёт запись.
-func (a *V1) getLoyalty(username string) (*models.LoyaltyInfoResponse, error) {
-	a.flushPendingDecrements(username)
-
-	loyalty, err := a.loyalty.GetLoyalty(username)
-	if err == nil {
-		return loyalty, nil
-	}
+	loyalty, err := a.loyalty.GetLoyalty(ctx, username)
 	if errors.Is(err, ErrNotFound) {
-		return a.loyalty.CreateLoyalty(username)
+		return a.loyalty.CreateLoyalty(ctx, username)
 	}
-	return nil, err
+	return loyalty, err
 }
 
-// findHotel ищет отель по uid среди всех отелей reservation-service.
-func (a *V1) findHotel(hotelUid string) (*models.HotelResponse, error) {
-	page, err := a.reservations.ListHotels(0, 100)
+func (a *V1) findHotel(ctx context.Context, hotelUid string) (*models.HotelResponse, error) {
+	page, err := a.reservations.ListHotels(ctx, 0, 100)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +83,6 @@ func (a *V1) findHotel(hotelUid string) (*models.HotelResponse, error) {
 	return nil, nil
 }
 
-// nightsBetween считает количество ночей между двумя датами YYYY-MM-DD.
 func nightsBetween(start, end string) (int, error) {
 	s, err := time.Parse("2006-01-02", start)
 	if err != nil {
@@ -120,168 +95,107 @@ func nightsBetween(start, end string) (int, error) {
 	return int(e.Sub(s).Hours() / 24), nil
 }
 
-// writeValidationError — сокращение для частого ответа.
 func writeValidationError(c *gin.Context, errs ...models.ErrorDescription) {
-	c.JSON(http.StatusBadRequest, models.ValidationErrorResponse{
-		Message: "Invalid data",
-		Errors:  errs,
-	})
+	c.JSON(http.StatusBadRequest, models.ValidationErrorResponse{Message: "Invalid data", Errors: errs})
 }
 
 func (a *V1) queueDecrement(username string) {
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.pendingDecrements[username]++
-	a.mu.Unlock()
 }
 
-// flushPendingDecrements пытается применить накопленные декременты.
-// Best-effort: при ошибке оставляет остаток на следующий раз.
-func (a *V1) flushPendingDecrements(username string) {
+// Retry with this subject's current verified token, never with a retained old token.
+func (a *V1) flushPendingDecrements(ctx context.Context, username string) error {
 	a.mu.Lock()
-	n := a.pendingDecrements[username]
-	a.mu.Unlock()
-	if n == 0 {
-		return
-	}
-
-	applied := 0
-	for i := 0; i < n; i++ {
-		if err := a.loyalty.DecrementReservations(username); err != nil {
-			break
+	defer a.mu.Unlock()
+	for a.pendingDecrements[username] > 0 {
+		if err := a.loyalty.DecrementReservations(ctx, username); err != nil {
+			if errors.Is(err, ErrUnauthorized) {
+				return err
+			}
+			return nil
 		}
-		applied++
+		a.pendingDecrements[username]--
 	}
-	if applied == 0 {
-		return
-	}
-
-	a.mu.Lock()
-	a.pendingDecrements[username] -= applied
-	if a.pendingDecrements[username] <= 0 {
-		delete(a.pendingDecrements, username)
-	}
-	a.mu.Unlock()
+	delete(a.pendingDecrements, username)
+	return nil
 }
-
-// ============================================================
-// GET /api/v1/hotels?page=&size=
-// ============================================================
 
 func (a *V1) HandleGetHotels(c *gin.Context) {
-	pageStr := c.DefaultQuery("page", "1")
-	sizeStr := c.DefaultQuery("size", "10")
-
-	page, err := strconv.Atoi(pageStr)
+	page, err := strconv.Atoi(c.DefaultQuery("page", "1"))
 	if err != nil || page < 1 {
-		writeValidationError(c, models.ErrorDescription{
-			Field: "page", Error: "must be a positive integer",
-		})
+		writeValidationError(c, models.ErrorDescription{Field: "page", Error: "must be a positive integer"})
 		return
 	}
-	size, err := strconv.Atoi(sizeStr)
+	size, err := strconv.Atoi(c.DefaultQuery("size", "10"))
 	if err != nil || size < 1 || size > 100 {
-		writeValidationError(c, models.ErrorDescription{
-			Field: "size", Error: "must be between 1 and 100",
-		})
+		writeValidationError(c, models.ErrorDescription{Field: "size", Error: "must be between 1 and 100"})
 		return
 	}
-
-	// reservation-service использует 0-индексную пагинацию
-	resp, err := a.reservations.ListHotels(page-1, size)
+	resp, err := a.reservations.ListHotels(c.Request.Context(), page-1, size)
 	if err != nil {
 		if errors.Is(err, ErrServiceUnavailable) {
-			// Fallback: empty list — graceful degradation for a non-critical read.
-			c.JSON(http.StatusOK, models.PaginationResponse{
-				Page:          page,
-				PageSize:      size,
-				TotalElements: 0,
-				Items:         []models.HotelResponse{},
-			})
+			c.JSON(http.StatusOK, models.PaginationResponse{Page: page, PageSize: size, Items: []models.HotelResponse{}})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
+		writeError(c, err)
 		return
 	}
-
-	// возвращаем клиенту 1-индексный номер страницы, как он и просил
 	resp.Page = page
 	c.JSON(http.StatusOK, resp)
 }
-
-// ============================================================
-// GET /api/v1/me
-// ============================================================
 
 func (a *V1) HandleGetMe(c *gin.Context) {
 	username, ok := getUserName(c)
 	if !ok {
 		return
 	}
-
-	reservations, err := a.reservations.ListReservations(username)
+	ctx := c.Request.Context()
+	reservations, err := a.reservations.ListReservations(ctx, username)
 	if err != nil {
 		if errors.Is(err, ErrServiceUnavailable) {
 			reservations = []models.ReservationResponse{}
 		} else {
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
+			writeError(c, err)
 			return
 		}
 	}
-
-	var loyalty *models.LoyaltyInfoResponse
-	loyalty, err = a.getLoyalty(username)
+	loyalty, err := a.getLoyalty(ctx, username)
 	if err != nil {
 		if errors.Is(err, ErrServiceUnavailable) {
-			c.JSON(http.StatusOK, gin.H{
-				"reservations": reservations,
-				"loyalty":      gin.H{},
-			})
-			return
-		} else {
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
+			c.JSON(http.StatusOK, gin.H{"reservations": reservations, "loyalty": gin.H{}})
 			return
 		}
+		writeError(c, err)
+		return
 	}
-
-	c.JSON(http.StatusOK, models.MeResponse{
-		Reservations: reservations,
-		Loyalty:      loyalty,
-	})
+	c.JSON(http.StatusOK, models.MeResponse{Reservations: reservations, Loyalty: loyalty})
 }
-
-// ============================================================
-// GET /api/v1/reservations
-// ============================================================
 
 func (a *V1) HandleGetReservations(c *gin.Context) {
 	username, ok := getUserName(c)
 	if !ok {
 		return
 	}
-
-	reservations, err := a.reservations.ListReservations(username)
+	reservations, err := a.reservations.ListReservations(c.Request.Context(), username)
 	if err != nil {
 		if errors.Is(err, ErrServiceUnavailable) {
 			reservations = []models.ReservationResponse{}
 		} else {
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
+			writeError(c, err)
 			return
 		}
 	}
-
 	c.JSON(http.StatusOK, reservations)
 }
-
-// ============================================================
-// POST /api/v1/reservations
-// ============================================================
 
 func (a *V1) HandleCreateReservation(c *gin.Context) {
 	username, ok := getUserName(c)
 	if !ok {
 		return
 	}
-
+	ctx := c.Request.Context()
 	var req struct {
 		HotelUid  string `json:"hotelUid"`
 		StartDate string `json:"startDate"`
@@ -291,8 +205,6 @@ func (a *V1) HandleCreateReservation(c *gin.Context) {
 		writeValidationError(c, models.ErrorDescription{Field: "body", Error: err.Error()})
 		return
 	}
-
-	// валидация входных полей
 	errs := []models.ErrorDescription{}
 	if req.HotelUid == "" {
 		errs = append(errs, models.ErrorDescription{Field: "hotelUid", Error: "hotelUid is required"})
@@ -308,33 +220,28 @@ func (a *V1) HandleCreateReservation(c *gin.Context) {
 		return
 	}
 
-	// 1) лояльность — non-critical source → fallback to default Bronze
-	loyalty, err := a.getLoyalty(username)
+	loyalty, err := a.getLoyalty(ctx, username)
 	if err != nil {
 		if errors.Is(err, ErrServiceUnavailable) {
-			c.JSON(http.StatusServiceUnavailable,
-				models.ErrorResponse{Message: "Loyalty Service unavailable"})
-			return
+			c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{Message: "Loyalty Service unavailable"})
+		} else {
+			writeError(c, err)
 		}
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
 		return
 	}
-	// 2) отель — critical source
-	hotel, err := a.findHotel(req.HotelUid)
+	hotel, err := a.findHotel(ctx, req.HotelUid)
 	if err != nil {
 		if errors.Is(err, ErrServiceUnavailable) {
 			c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{Message: "hotel service temporarily unavailable"})
-			return
+		} else {
+			writeError(c, err)
 		}
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
 		return
 	}
 	if hotel == nil {
 		writeValidationError(c, models.ErrorDescription{Field: "hotelUid", Error: "hotel not found"})
 		return
 	}
-
-	// 3) цена
 	nights, err := nightsBetween(req.StartDate, req.EndDate)
 	if err != nil {
 		writeValidationError(c, models.ErrorDescription{Field: "startDate", Error: "invalid date format, expected YYYY-MM-DD"})
@@ -344,108 +251,79 @@ func (a *V1) HandleCreateReservation(c *gin.Context) {
 		writeValidationError(c, models.ErrorDescription{Field: "endDate", Error: "endDate must be after startDate"})
 		return
 	}
-	totalPrice := hotel.Price * nights
-	discountedPrice := totalPrice * (100 - loyalty.Discount) / 100
-
-	// 4) платёж — critical source
-	payment, err := a.payments.Pay(discountedPrice)
+	price := hotel.Price * nights * (100 - loyalty.Discount) / 100
+	payment, err := a.payments.Pay(ctx, price)
 	if err != nil {
 		if errors.Is(err, ErrServiceUnavailable) {
 			c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{Message: "payment service temporarily unavailable"})
-			return
+		} else {
+			writeError(c, err)
 		}
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
 		return
 	}
-
-	// 5) бронь — critical source; при ошибке откатываем платёж
-	createReq := models.CreateReservationRequest{
-		HotelUid:      req.HotelUid,
-		StartDate:     req.StartDate,
-		EndDate:       req.EndDate,
-		Discount:      loyalty.Discount,
-		Price:         discountedPrice,
-		Status:        models.ReservationStatusPaid,
-		PaymentStatus: payment.Status,
-	}
-	created, err := a.reservations.CreateReservation(username, createReq)
+	created, err := a.reservations.CreateReservation(ctx, username, models.CreateReservationRequest{
+		HotelUid: req.HotelUid, StartDate: req.StartDate, EndDate: req.EndDate,
+		Discount: loyalty.Discount, Price: price, Status: models.ReservationStatusPaid, PaymentStatus: payment.Status,
+	})
 	if err != nil {
-		// rollback: reverse the payment
-		_ = a.payments.Reverse(payment.PaymentUID)
+		_ = a.payments.Reverse(ctx, payment.PaymentUID)
 		if errors.Is(err, ErrServiceUnavailable) {
 			c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{Message: "reservation service temporarily unavailable"})
-			return
+		} else {
+			writeError(c, err)
 		}
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
 		return
 	}
-
-	// 6) инкремент лояльности — critical for the compound operation;
-	//    при ошибке откатываем бронь и платёж.
-	if err := a.loyalty.IncrementReservations(username); err != nil {
-		_ = a.reservations.CancelReservation(username, created.ReservationUid)
-		_ = a.payments.Reverse(payment.PaymentUID)
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: "failed to update loyalty, operation rolled back"})
+	if err := a.loyalty.IncrementReservations(ctx, username); err != nil {
+		_ = a.reservations.CancelReservation(ctx, username, created.ReservationUid)
+		_ = a.payments.Reverse(ctx, payment.PaymentUID)
+		if errors.Is(err, ErrUnauthorized) {
+			auth.Unauthorized(c)
+		} else {
+			c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: "failed to update loyalty, operation rolled back"})
+		}
 		return
 	}
-
 	c.JSON(http.StatusOK, created)
 }
-
-// ============================================================
-// GET /api/v1/reservations/{reservationUid}
-// ============================================================
 
 func (a *V1) HandleGetReservationByUid(c *gin.Context) {
 	username, ok := getUserName(c)
 	if !ok {
 		return
 	}
-	reservationUid := c.Param("reservationUid")
-	if reservationUid == "" {
+	uid := c.Param("reservationUid")
+	if uid == "" {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse{Message: "reservationUid is required"})
 		return
 	}
-
-	reservation, err := a.reservations.GetReservation(username, reservationUid)
+	reservation, err := a.reservations.GetReservation(c.Request.Context(), username, uid)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		switch {
+		case errors.Is(err, ErrNotFound):
 			c.JSON(http.StatusNotFound, models.ErrorResponse{Message: "Reservation not found"})
-			return
+		case errors.Is(err, ErrServiceUnavailable):
+			c.JSON(http.StatusOK, models.ReservationResponse{ReservationUid: uid})
+		default:
+			writeError(c, err)
 		}
-		if errors.Is(err, ErrServiceUnavailable) {
-			// Fallback: return a minimal object with the UID so the client
-			// can still correlate with other systems.
-			c.JSON(http.StatusOK, models.ReservationResponse{
-				ReservationUid: reservationUid,
-			})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
 		return
 	}
-
 	c.JSON(http.StatusOK, reservation)
 }
-
-// ============================================================
-// DELETE /api/v1/reservations/{reservationUid}
-// ============================================================
 
 func (a *V1) HandleCancelReservation(c *gin.Context) {
 	username, ok := getUserName(c)
 	if !ok {
 		return
 	}
-	reservationUid := c.Param("reservationUid")
-	if reservationUid == "" {
+	ctx := c.Request.Context()
+	uid := c.Param("reservationUid")
+	if uid == "" {
 		c.JSON(http.StatusBadRequest, models.ErrorResponse{Message: "reservationUid is required"})
 		return
 	}
-
-	// 1) отменить бронь — critical source
-	err := a.reservations.CancelReservation(username, reservationUid)
-	if err != nil {
+	if err := a.reservations.CancelReservation(ctx, username, uid); err != nil {
 		switch {
 		case errors.Is(err, ErrNotFound):
 			c.JSON(http.StatusNotFound, models.ErrorResponse{Message: "Reservation not found"})
@@ -454,40 +332,33 @@ func (a *V1) HandleCancelReservation(c *gin.Context) {
 		case errors.Is(err, ErrServiceUnavailable):
 			c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{Message: "reservation service temporarily unavailable"})
 		default:
-			c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
+			writeError(c, err)
 		}
 		return
 	}
-
-	// 2) декремент лояльности — critical for the compound operation;
-	//    при ошибке откатываем отмену брони.
-	if err := a.loyalty.DecrementReservations(username); err != nil {
-		// loyalty недоступен → запоминаем, применим при следующем успешном контакте
+	if err := a.loyalty.DecrementReservations(ctx, username); err != nil {
+		if errors.Is(err, ErrUnauthorized) {
+			auth.Unauthorized(c)
+			return
+		}
 		a.queueDecrement(username)
 	}
-
 	c.Status(http.StatusNoContent)
 }
 
-// ============================================================
-// GET /api/v1/loyalty
-// ============================================================
 func (a *V1) HandleGetLoyalty(c *gin.Context) {
 	username, ok := getUserName(c)
 	if !ok {
 		return
 	}
-
-	loyalty, err := a.getLoyalty(username)
+	loyalty, err := a.getLoyalty(c.Request.Context(), username)
 	if err != nil {
 		if errors.Is(err, ErrServiceUnavailable) {
-			c.JSON(http.StatusServiceUnavailable,
-				models.ErrorResponse{Message: "Loyalty Service unavailable"})
-			return
+			c.JSON(http.StatusServiceUnavailable, models.ErrorResponse{Message: "Loyalty Service unavailable"})
+		} else {
+			writeError(c, err)
 		}
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Message: err.Error()})
 		return
 	}
-
 	c.JSON(http.StatusOK, loyalty)
 }

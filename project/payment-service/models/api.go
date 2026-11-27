@@ -1,7 +1,8 @@
 package models
 
 type PaymentRequest struct {
-	Price int `json:"price" binding:"required,gt=0"`
+	Subject string `json:"-"`
+	Price   int    `json:"price" binding:"required,gt=0"`
 }
 
 type PaymentResponse struct {

@@ -11,13 +11,12 @@ import (
 	"payment-service/config"
 	"payment-service/database"
 	"payment-service/logger"
-	"payment-service/middleware"
 	"payment-service/repository"
 	"payment-service/service"
 	"syscall"
 	"time"
 
-	"github.com/gin-gonic/gin"
+	"rsoi/common/auth"
 )
 
 const configPath string = "./config.yml"
@@ -28,6 +27,11 @@ func main() {
 	config, err := config.InitConfig(configPath)
 	if err != nil {
 		log.Fatalf("init config: %v", err)
+	}
+
+	validator, err := auth.NewValidator(config.OIDC, nil)
+	if err != nil {
+		log.Fatalf("init authorization: %v", err)
 	}
 
 	// Инициализация базы данных
@@ -42,21 +46,7 @@ func main() {
 	controller := api.NewV1(paymentService)
 	port := config.HTTP.Port
 
-	r := gin.New()
-
-	r.Use(middleware.SlogMiddleware())
-	r.Use(gin.Recovery())
-
-	v1 := r.Group("/api/v1")
-	{
-		v1.POST("/payment", controller.HandlePaymentCreate)
-		v1.GET("/payment/:paymentUid", controller.HandlePaymentGetByUID)
-		v1.DELETE("/payment/:paymentUid", controller.HandlePaymentCancel)
-
-		r.GET("/manage/health", func(c *gin.Context) {
-			c.Status(http.StatusOK)
-		})
-	}
+	r := newRouter(controller, validator)
 
 	log.Printf("Running at %s:%d", config.HTTP.Host, config.HTTP.Port)
 

@@ -11,13 +11,12 @@ import (
 	"reservation-service/config"
 	"reservation-service/database"
 	"reservation-service/logger"
-	"reservation-service/middleware"
 	"reservation-service/repository"
 	"reservation-service/service"
 	"syscall"
 	"time"
 
-	"github.com/gin-gonic/gin"
+	"rsoi/common/auth"
 )
 
 const configPath string = "./config.yml"
@@ -28,6 +27,11 @@ func main() {
 	config, err := config.InitConfig(configPath)
 	if err != nil {
 		log.Fatalf("init config: %v", err)
+	}
+
+	validator, err := auth.NewValidator(config.OIDC, nil)
+	if err != nil {
+		log.Fatalf("init authorization: %v", err)
 	}
 
 	// Инициализация базы данных
@@ -42,24 +46,7 @@ func main() {
 	controller := api.NewV1(reservationService)
 	port := config.HTTP.Port
 
-	r := gin.New()
-
-	r.Use(middleware.SlogMiddleware())
-	r.Use(gin.Recovery())
-
-	v1 := r.Group("/api/v1")
-	{
-		v1.GET("/hotels", controller.HandleHotelsList)
-
-		v1.GET("/reservations", controller.HandleReservationList)
-		v1.POST("/reservations", controller.HandleReservationCreate)
-		v1.GET("/reservations/:reservationUid", controller.HandleReservationGet)
-		v1.DELETE("/reservations/:reservationUid", controller.HandleReservationCancel)
-
-		r.GET("/manage/health", func(c *gin.Context) {
-			c.Status(http.StatusOK)
-		})
-	}
+	r := newRouter(controller, validator)
 
 	log.Printf("Running at %s:%d", config.HTTP.Host, config.HTTP.Port)
 

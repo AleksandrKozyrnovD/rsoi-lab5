@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
+	"rsoi/common/auth"
 
 	"reservation-service/models"
 	"reservation-service/service"
@@ -63,9 +64,8 @@ func (a *V1) HandleHotelsList(c *gin.Context) {
 
 // GET /api/v1/reservations
 func (a *V1) HandleReservationList(c *gin.Context) {
-	username := c.GetHeader("X-User-Name")
-	if username == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Message: "X-User-Name header is required"})
+	username, ok := auth.RequireSubject(c)
+	if !ok {
 		return
 	}
 
@@ -80,9 +80,8 @@ func (a *V1) HandleReservationList(c *gin.Context) {
 
 // POST /api/v1/reservations
 func (a *V1) HandleReservationCreate(c *gin.Context) {
-	username := c.GetHeader("X-User-Name")
-	if username == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Message: "X-User-Name header is required"})
+	username, ok := auth.RequireSubject(c)
+	if !ok {
 		return
 	}
 
@@ -133,9 +132,8 @@ func (a *V1) HandleReservationCreate(c *gin.Context) {
 
 // GET /api/v1/reservations/{reservationUid}
 func (a *V1) HandleReservationGet(c *gin.Context) {
-	username := c.GetHeader("X-User-Name")
-	if username == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Message: "X-User-Name header is required"})
+	username, ok := auth.RequireSubject(c)
+	if !ok {
 		return
 	}
 
@@ -160,9 +158,8 @@ func (a *V1) HandleReservationGet(c *gin.Context) {
 
 // DELETE /api/v1/reservations/{reservationUid}
 func (a *V1) HandleReservationCancel(c *gin.Context) {
-	username := c.GetHeader("X-User-Name")
-	if username == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Message: "X-User-Name header is required"})
+	username, ok := auth.RequireSubject(c)
+	if !ok {
 		return
 	}
 

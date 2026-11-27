@@ -3,7 +3,7 @@
     {
       "name": "Run Postman",
       "setup": "",
-      "run": "newman run -e <variant>/postman/environment.json <variant>/postman/collection.json",
+      "run": "newman run -e \"$HOME/.config/rsoi-lab5-ci/postman-environment.json\" v2/postman/collection.json",
       "input": "",
       "output": "",
       "comparison": "included",

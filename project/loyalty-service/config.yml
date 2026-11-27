@@ -1,3 +1,7 @@
+oidc:
+  issuer: "https://rsoi-lab5-dev.us.auth0.com/"
+  audience: "https://rsoi-lab5/api"
+
 http:
   host: "0.0.0.0"
   port: 8050

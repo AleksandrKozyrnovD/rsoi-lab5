@@ -8,7 +8,6 @@ import (
 	"loyalty-service/config"
 	"loyalty-service/database"
 	"loyalty-service/logger"
-	"loyalty-service/middleware"
 	"loyalty-service/repository"
 	"loyalty-service/service"
 	"net/http"
@@ -17,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gin-gonic/gin"
+	"rsoi/common/auth"
 )
 
 const configPath string = "./config.yml"
@@ -28,6 +27,11 @@ func main() {
 	config, err := config.InitConfig(configPath)
 	if err != nil {
 		log.Fatalf("init config: %v", err)
+	}
+
+	validator, err := auth.NewValidator(config.OIDC, nil)
+	if err != nil {
+		log.Fatalf("init authorization: %v", err)
 	}
 
 	// Инициализация базы данных
@@ -42,22 +46,7 @@ func main() {
 	controller := api.NewV1(loyaltyService)
 	port := config.HTTP.Port
 
-	r := gin.New()
-
-	r.Use(middleware.SlogMiddleware())
-	r.Use(gin.Recovery())
-
-	v1 := r.Group("/api/v1")
-	{
-		v1.POST("/loyalty", controller.HandleLoyaltyCreate)
-		v1.GET("/loyalty/:username", controller.HandleLoyaltyGetByUsername)
-		v1.POST("/loyalty/:username/reservations", controller.HandleLoyaltyIncrementReservations)
-		v1.DELETE("/loyalty/:username/reservations", controller.HandleLoyaltyDecrementReservations)
-
-		r.GET("/manage/health", func(c *gin.Context) {
-			c.Status(http.StatusOK)
-		})
-	}
+	r := newRouter(controller, validator)
 
 	log.Printf("Running at %s:%d", config.HTTP.Host, config.HTTP.Port)
 

@@ -1,21 +1,17 @@
+# Build context: project/.
 FROM golang:1.27.0-alpine AS builder
-
-WORKDIR /app
-
-COPY go.mod go.sum* ./
+WORKDIR /src/reservation-service
+COPY common/ /src/common/
+COPY reservation-service/go.mod reservation-service/go.sum ./
 RUN go mod download
+COPY reservation-service/ ./
+RUN CGO_ENABLED=0 go build -trimpath -o /out/service .
 
-COPY ./ ./
-RUN go mod tidy && go build -o reservationservice .
-
-FROM alpine:3.20
-
+FROM alpine:3.22
+RUN apk add --no-cache ca-certificates
 WORKDIR /app
-
-COPY --from=builder --chmod=755 /app/reservationservice /reservationservice
-COPY --from=builder /app/config.yml /app/config.yml
-
-
+COPY --from=builder /out/service /app/service
+COPY reservation-service/config.yml /app/config.yml
+USER 10001:10001
 EXPOSE 8070
-
-ENTRYPOINT ["/reservationservice"]
+ENTRYPOINT ["/app/service"]
